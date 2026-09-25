@@ -1,0 +1,25 @@
+======================================================================
+RESULTADOS — k=10, alpha(híbrido)=0.9, k_neighbors=20, usuários avaliados=200,948
+======================================================================
+
+Colaborativo — RMSE: 0.9777  MAE: 0.7443  (n=5,164,894 predições)
+
+Motor          Precision@10   Recall@10      Coverage    
+popularity     0.0467         0.0396         0.0007      
+collaborative  0.0213         0.0396         0.188       
+content        0.0903         0.0776         0.1538      
+hybrid         0.031          0.0508         0.1417      
+
+Cold-start NATURAL (usuários com <= 5 avaliações no treino, n=10,047 — ml-32m raramente produz isso, ver nota no docstring)
+Motor          Cold P@10      Cold R@10      
+popularity     0.0328         0.0322         
+collaborative  0.0275         0.0314         
+content        0.0186         0.0184         
+hybrid         0.0306         0.0351         
+
+Cold-start SINTÉTICO / Given-N (treino truncado de propósito, n=10,047 usuários)
+Motor          Given-N P@10   Given-N R@10   
+popularity     0.0328         0.0322         
+collaborative  0.0275         0.0314         
+content        0.0186         0.0184         
+hybrid         0.0306         0.0351         

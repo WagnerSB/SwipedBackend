@@ -1,0 +1,75 @@
+{
+  "partial": false,
+  "users_processed": 10000,
+  "users_total_planned": 10000,
+  "k": 10,
+  "k_neighbors": 20,
+  "alphas": {
+    "0.2": {
+      "precision_at_k": 0.1201,
+      "recall_at_k": 0.1109,
+      "coverage": 0.049,
+      "cold_precision_at_k": 0.0376,
+      "cold_recall_at_k": 0.0423,
+      "given_n_precision_at_k": 0.0376,
+      "given_n_recall_at_k": 0.0423,
+      "fallback_to_popularity_count": 0,
+      "fallback_to_popularity_pct": 0.0
+    },
+    "0.3": {
+      "precision_at_k": 0.1292,
+      "recall_at_k": 0.1249,
+      "coverage": 0.0413,
+      "cold_precision_at_k": 0.045,
+      "cold_recall_at_k": 0.0522,
+      "given_n_precision_at_k": 0.045,
+      "given_n_recall_at_k": 0.0522,
+      "fallback_to_popularity_count": 0,
+      "fallback_to_popularity_pct": 0.0
+    },
+    "0.4": {
+      "precision_at_k": 0.1315,
+      "recall_at_k": 0.1296,
+      "coverage": 0.0357,
+      "cold_precision_at_k": 0.045,
+      "cold_recall_at_k": 0.0532,
+      "given_n_precision_at_k": 0.045,
+      "given_n_recall_at_k": 0.0532,
+      "fallback_to_popularity_count": 0,
+      "fallback_to_popularity_pct": 0.0
+    },
+    "0.45": {
+      "precision_at_k": 0.1302,
+      "recall_at_k": 0.1275,
+      "coverage": 0.0346,
+      "cold_precision_at_k": 0.0448,
+      "cold_recall_at_k": 0.0531,
+      "given_n_precision_at_k": 0.0448,
+      "given_n_recall_at_k": 0.0531,
+      "fallback_to_popularity_count": 0,
+      "fallback_to_popularity_pct": 0.0
+    },
+    "0.5": {
+      "precision_at_k": 0.1264,
+      "recall_at_k": 0.1235,
+      "coverage": 0.0357,
+      "cold_precision_at_k": 0.0428,
+      "cold_recall_at_k": 0.0497,
+      "given_n_precision_at_k": 0.0428,
+      "given_n_recall_at_k": 0.0497,
+      "fallback_to_popularity_count": 0,
+      "fallback_to_popularity_pct": 0.0
+    },
+    "0.6": {
+      "precision_at_k": 0.1114,
+      "recall_at_k": 0.1091,
+      "coverage": 0.0391,
+      "cold_precision_at_k": 0.0392,
+      "cold_recall_at_k": 0.045,
+      "given_n_precision_at_k": 0.0392,
+      "given_n_recall_at_k": 0.045,
+      "fallback_to_popularity_count": 0,
+      "fallback_to_popularity_pct": 0.0
+    }
+  }
+}

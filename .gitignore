@@ -1,0 +1,4 @@
+.env
+.rec_cache
+__pycache__
+training_data/*
