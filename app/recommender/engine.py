@@ -8,6 +8,13 @@ Diferenças em relação à versão PostgreSQL:
     para detectar mudanças na coleção sem varrer tudo
   - merge usa update_one com upsert=True em vez de INSERT ... ON CONFLICT
   - bulk_write com UpdateOne(upsert=True) para inserções em lote eficientes
+
+Frescor das recomendações (swipes novos valem na próxima chamada):
+  - Vizinhos da base são buscados com o vetor ATUAL do usuário (base +
+    delta) via UserIndex.find_neighbors_for_vector, não com a linha
+    congelada do startup. Usuário criado depois do startup também ganha
+    vizinhos da base na hora.
+  - Predição com média suavizada (damping) — ver _predict.
 """
 
 import hashlib
@@ -37,12 +44,22 @@ class RecommenderState:
         self.index:       UserIndex | None             = None
         self.base_matrix: dict[int, dict[int, float]] = {}
         self.delta:       Delta | None                 = None
+        self.global_mean: float                        = 3.5  # prior do damping em _predict
 
     def ready(self) -> bool:
         return self.index is not None and bool(self.base_matrix)
 
 
 state = RecommenderState()
+
+
+def _global_mean(user_matrix: dict) -> float:
+    """Média de todos os ratings da base — prior da média suavizada em _predict."""
+    total, n = 0.0, 0
+    for ratings in user_matrix.values():
+        total += sum(ratings.values())
+        n     += len(ratings)
+    return total / n if n else 3.5
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +127,7 @@ async def startup(db: AsyncIOMotorDatabase) -> None:
     if index is not None and user_matrix is not None:
         state.index       = index
         state.base_matrix = user_matrix
+        state.global_mean = _global_mean(user_matrix)
         print("[engine] Pronto (cache).", flush=True)
         return
 
@@ -126,6 +144,7 @@ async def startup(db: AsyncIOMotorDatabase) -> None:
 
     state.index       = index
     state.base_matrix = user_matrix
+    state.global_mean = _global_mean(user_matrix)
     print("[engine] Pronto.", flush=True)
 
 
@@ -148,6 +167,7 @@ async def rebuild(db: AsyncIOMotorDatabase) -> dict:
 
     state.index       = index
     state.base_matrix = user_matrix
+    state.global_mean = _global_mean(user_matrix)
 
     return {
         "status":    "ok",
@@ -240,10 +260,18 @@ def _find_neighbors(
 
     sim_scores: dict[int, float] = {}
 
+    # Base: usa o vetor ATUAL do alvo (base + delta), não a linha do startup.
     if state.index:
-        for uid, sim in state.index.find_neighbors_base(target_id, k * 2):
+        for uid, sim in state.index.find_neighbors_for_vector(
+            target_vec, k * 2, exclude_id=target_id
+        ):
             sim_scores[uid] = sim
 
+    # Delta: quem avaliou algo depois do startup. A similaridade aqui usa o
+    # vetor completo e atual dos DOIS lados, então sempre sobrescreve a da
+    # base (que enxerga o candidato só como estava no startup). O código
+    # antigo mantinha o maior valor (`sim > sim_scores[uid]`), o que
+    # preservava um valor defasado quando a similaridade real tinha caído.
     for uid, d_ratings in delta_matrix.items():
         if uid == target_id:
             continue
@@ -251,9 +279,7 @@ def _find_neighbors(
         if uid in state.base_matrix:
             candidate.update(state.base_matrix[uid])
         candidate.update(d_ratings)
-        sim = sim_fn(target_vec, candidate)
-        if uid not in sim_scores or sim > sim_scores[uid]:
-            sim_scores[uid] = sim
+        sim_scores[uid] = sim_fn(target_vec, candidate)
 
     return sorted(sim_scores.items(), key=lambda x: x[1], reverse=True)[:k]
 
@@ -268,6 +294,15 @@ def _predict(
         seen.update(state.base_matrix[target_id])
     if target_id in delta_matrix:
         seen.update(delta_matrix[target_id])
+
+    # Média suavizada (damping): encolhe a previsão em direção à média global
+    # quando poucos vizinhos sustentam o filme.
+    #     previsão = (Σ sim·r + λ·μ) / (Σ|sim| + λ)
+    # λ=0 reproduz exatamente a média ponderada antiga. Sem isso, um filme
+    # que UM vizinho avaliou com 5 empata em 5.0 com um que 15 vizinhos
+    # avaliaram com 5, e o top-N vira uma fatia arbitrária dos empatados.
+    lam = getattr(settings, "cf_damping", 1.0)
+    mu  = state.global_mean
 
     weighted_sum: dict[int, float] = defaultdict(float)
     sim_sum:      dict[int, float] = defaultdict(float)
@@ -285,7 +320,11 @@ def _predict(
                 weighted_sum[mid] += sim * rating
                 sim_sum[mid]      += abs(sim)
 
-    return {mid: ws / sim_sum[mid] for mid, ws in weighted_sum.items() if sim_sum[mid] > 0}
+    return {
+        mid: (ws + lam * mu) / (sim_sum[mid] + lam)
+        for mid, ws in weighted_sum.items()
+        if sim_sum[mid] > 0
+    }
 
 
 # ---------------------------------------------------------------------------

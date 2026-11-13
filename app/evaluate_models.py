@@ -155,14 +155,17 @@ def apply_synthetic_cold_start(
         return set()
 
     n_chosen = max(1, int(len(eligible) * fraction))
-    chosen = set(rng.sample(eligible, min(n_chosen, len(eligible))))
+    # Lista, não set: iterar um set com ids ObjectId (str) segue a ordem do hash,
+    # que muda a cada processo (PYTHONHASHSEED) — o rng seria consumido em ordem
+    # diferente e a mesma seed daria truncamentos diferentes entre execuções.
+    chosen = rng.sample(eligible, min(n_chosen, len(eligible)))
 
     for uid in chosen:
         movie_ids = list(train[uid].keys())
         keep = rng.sample(movie_ids, given_n)
         train[uid] = {mid: train[uid][mid] for mid in keep}
 
-    return chosen
+    return set(chosen)
 
 
 async def materialize_train_collection(real_db, train: dict):
@@ -209,9 +212,55 @@ def rmse_mae(pairs: list[tuple[float, float]]) -> tuple[float, float]:
 # Avaliação — chama diretamente as funções de app.recommender.*
 # ---------------------------------------------------------------------------
 
+def _summarize_metric(m: dict) -> dict:
+    return {
+        "precision_at_k": round(float(np.mean(m["precision"])), 4) if m["precision"] else None,
+        "recall_at_k":    round(float(np.mean(m["recall"])), 4) if m["recall"] else None,
+    }
+
+
+def _build_result(
+    metrics, cold_metrics, given_n_metrics, recommended_sets, rmse_pairs, total_movies,
+    k, alpha, k_neighbors, users_processed, users_total, cold_start_users, synthetic_cold_total,
+    partial: bool,
+) -> dict:
+    names = tuple(metrics.keys())
+    rmse, mae = rmse_mae(rmse_pairs)
+    result = {
+        "partial": partial,  # True = interrompido no meio (Ctrl+C ou checkpoint periódico), não é a rodada final
+        "users_processed": users_processed,
+        "users_total_planned": users_total,
+        "k": k,
+        "alpha": alpha,
+        "k_neighbors": k_neighbors,
+        "cold_start_users": cold_start_users,
+        "synthetic_cold_users": synthetic_cold_total,
+        "collaborative_rmse": None if np.isnan(rmse) else round(rmse, 4),
+        "collaborative_mae":  None if np.isnan(mae) else round(mae, 4),
+        "n_rmse_predictions": len(rmse_pairs),
+        "models": {},
+    }
+    for name in names:
+        s  = _summarize_metric(metrics[name])
+        cs = _summarize_metric(cold_metrics[name])
+        gs = _summarize_metric(given_n_metrics[name])
+        coverage = round(len(recommended_sets[name]) / total_movies, 4) if total_movies else None
+        result["models"][name] = {
+            "precision_at_k":         s["precision_at_k"],
+            "recall_at_k":            s["recall_at_k"],
+            "coverage":               coverage,
+            "cold_precision_at_k":    cs["precision_at_k"],
+            "cold_recall_at_k":       cs["recall_at_k"],
+            "given_n_precision_at_k": gs["precision_at_k"],
+            "given_n_recall_at_k":    gs["recall_at_k"],
+        }
+    return result
+
+
 async def evaluate(
     eval_db, train: dict, test: dict, k: int, alpha: float, k_neighbors: int,
     synthetic_cold_users: set | None = None,
+    checkpoint_path: str | None = None, checkpoint_every: int = 5000,
 ) -> dict:
     synthetic_cold_users = synthetic_cold_users or set()
 
@@ -235,92 +284,100 @@ async def evaluate(
     test_users = [u for u in test if u in train]
     print(f"[eval] Avaliando {len(test_users):,} usuários...", flush=True)
 
-    for i, uid in enumerate(test_users):
-        seen     = set(train[uid].keys())
-        relevant = {mid for mid, r in test[uid].items() if r >= RELEVANCE_THRESHOLD}
-        is_cold  = len(train[uid]) <= COLD_START_MAX_RATINGS
-        is_given_n = uid in synthetic_cold_users
+    def _checkpoint(i_done: int, partial: bool) -> dict:
+        n_cold_so_far = sum(
+            1 for u in test_users[:i_done] if len(train[u]) <= COLD_START_MAX_RATINGS
+        )
+        result = _build_result(
+            metrics, cold_metrics, given_n_metrics, recommended_sets, rmse_pairs, total_movies,
+            k, alpha, k_neighbors,
+            users_processed=i_done, users_total=len(test_users),
+            cold_start_users=n_cold_so_far,
+            synthetic_cold_total=len(synthetic_cold_users & set(test_users[:i_done])),
+            partial=partial,
+        )
+        if checkpoint_path:
+            with open(checkpoint_path, "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False, indent=2)
+        return result
 
-        # --- popularidade: usa o ranking já pronto de popularity.state ---
-        pop_rec = [row["movieId"] for row in popularity.state.ranking if row["movieId"] not in seen][:k]
+    i = 0
+    try:
+        for i, uid in enumerate(test_users):
+            seen     = set(train[uid].keys())
+            relevant = {mid for mid, r in test[uid].items() if r >= RELEVANCE_THRESHOLD}
+            is_cold  = len(train[uid]) <= COLD_START_MAX_RATINGS
+            is_given_n = uid in synthetic_cold_users
 
-        # --- colaborativo: engine.cf_scores() = a mesma função que hybrid.py usa ---
-        cf_scores = engine.cf_scores(uid, k=k_neighbors)
-        cf_rec = [m for m, _ in sorted(cf_scores.items(), key=lambda x: x[1], reverse=True)][:k]
-        for mid, true_rating in test[uid].items():
-            if mid in cf_scores:
-                rmse_pairs.append((cf_scores[mid], true_rating))
+            # --- popularidade: usa o ranking já pronto de popularity.state ---
+            pop_rec = [row["movieId"] for row in popularity.state.ranking if row["movieId"] not in seen][:k]
 
-        # --- conteúdo: content.profile_scores() = a mesma função que hybrid.py usa ---
-        cb_scores = await content.profile_scores(eval_db, uid)
-        cb_rec = [m for m, _ in sorted(cb_scores.items(), key=lambda x: x[1], reverse=True) if m not in seen][:k]
+            # --- colaborativo: engine.cf_scores() = a mesma função que hybrid.py usa ---
+            cf_scores = engine.cf_scores(uid, k=k_neighbors)
+            cf_rec = [m for m, _ in sorted(cf_scores.items(), key=lambda x: x[1], reverse=True)][:k]
+            for mid, true_rating in test[uid].items():
+                if mid in cf_scores:
+                    rmse_pairs.append((cf_scores[mid], true_rating))
 
-        # --- híbrido: chama a MESMA hybrid.recommend() que a rota /recommendations/hybrid usa ---
-        hy_result = await hybrid.recommend(eval_db, uid, k=k_neighbors, top_n=k, alpha=alpha)
-        hy_rec = [r["movieId"] for r in hy_result.get("recommendations", [])]
+            # --- conteúdo: content.profile_scores() = a mesma função que hybrid.py usa ---
+            cb_scores = await content.profile_scores(eval_db, uid)
+            cb_rec = [m for m, _ in sorted(cb_scores.items(), key=lambda x: x[1], reverse=True) if m not in seen][:k]
 
-        for name, rec in (
-            ("popularity", pop_rec), ("collaborative", cf_rec),
-            ("content", cb_rec), ("hybrid", hy_rec),
-        ):
-            p, r_ = precision_recall_at_k(rec, relevant, k)
-            metrics[name]["precision"].append(p)
-            metrics[name]["recall"].append(r_)
-            recommended_sets[name].update(rec)
-            if is_cold:
-                cold_metrics[name]["precision"].append(p)
-                cold_metrics[name]["recall"].append(r_)
-            if is_given_n:
-                given_n_metrics[name]["precision"].append(p)
-                given_n_metrics[name]["recall"].append(r_)
+            # --- híbrido: chama a MESMA hybrid.recommend() que a rota /recommendations/hybrid usa ---
+            hy_result = await hybrid.recommend(eval_db, uid, k=k_neighbors, top_n=k, alpha=alpha)
+            hy_rec = [r["movieId"] for r in hy_result.get("recommendations", [])]
 
-        if (i + 1) % 500 == 0:
-            print(f"[eval] {i+1:,}/{len(test_users):,} usuários avaliados...", flush=True)
+            for name, rec in (
+                ("popularity", pop_rec), ("collaborative", cf_rec),
+                ("content", cb_rec), ("hybrid", hy_rec),
+            ):
+                p, r_ = precision_recall_at_k(rec, relevant, k)
+                metrics[name]["precision"].append(p)
+                metrics[name]["recall"].append(r_)
+                recommended_sets[name].update(rec)
+                if is_cold:
+                    cold_metrics[name]["precision"].append(p)
+                    cold_metrics[name]["recall"].append(r_)
+                if is_given_n:
+                    given_n_metrics[name]["precision"].append(p)
+                    given_n_metrics[name]["recall"].append(r_)
 
-    rmse, mae = rmse_mae(rmse_pairs)
-    n_cold = sum(1 for u in test_users if len(train[u]) <= COLD_START_MAX_RATINGS)
+            if (i + 1) % 500 == 0:
+                print(f"[eval] {i+1:,}/{len(test_users):,} usuários avaliados...", flush=True)
 
-    def summarize(m):
-        return {
-            "precision_at_k": round(float(np.mean(m["precision"])), 4) if m["precision"] else None,
-            "recall_at_k":    round(float(np.mean(m["recall"])), 4) if m["recall"] else None,
-        }
+            if checkpoint_path and (i + 1) % checkpoint_every == 0:
+                _checkpoint(i + 1, partial=True)
+                print(f"[eval] Checkpoint salvo em '{checkpoint_path}' ({i+1:,} usuários).", flush=True)
 
-    result = {
-        "k": k,
-        "alpha": alpha,
-        "k_neighbors": k_neighbors,
-        "users_evaluated": len(test_users),
-        "cold_start_users": n_cold,
-        "synthetic_cold_users": len(synthetic_cold_users & set(test_users)),
-        "collaborative_rmse": None if np.isnan(rmse) else round(rmse, 4),
-        "collaborative_mae":  None if np.isnan(mae) else round(mae, 4),
-        "n_rmse_predictions": len(rmse_pairs),
-        "models": {},
-    }
-    for name in names:
-        s  = summarize(metrics[name])
-        cs = summarize(cold_metrics[name])
-        gs = summarize(given_n_metrics[name])
-        coverage = round(len(recommended_sets[name]) / total_movies, 4) if total_movies else None
-        result["models"][name] = {
-            "precision_at_k":      s["precision_at_k"],
-            "recall_at_k":         s["recall_at_k"],
-            "coverage":            coverage,
-            "cold_precision_at_k": cs["precision_at_k"],
-            "cold_recall_at_k":    cs["recall_at_k"],
-            "given_n_precision_at_k": gs["precision_at_k"],
-            "given_n_recall_at_k":    gs["recall_at_k"],
-        }
-    return result
+    except KeyboardInterrupt:
+        print(
+            f"\n[eval] Interrompido em {i:,}/{len(test_users):,} usuários. "
+            f"Salvando o que já foi processado...",
+            flush=True,
+        )
+        result = _checkpoint(i, partial=True)
+        if checkpoint_path:
+            print(f"[eval] Resultado parcial salvo em '{checkpoint_path}'.", flush=True)
+        return result
+
+    return _build_result(
+        metrics, cold_metrics, given_n_metrics, recommended_sets, rmse_pairs, total_movies,
+        k, alpha, k_neighbors,
+        users_processed=len(test_users), users_total=len(test_users),
+        cold_start_users=sum(1 for u in test_users if len(train[u]) <= COLD_START_MAX_RATINGS),
+        synthetic_cold_total=len(synthetic_cold_users & set(test_users)),
+        partial=False,
+    )
 
 
 def format_report(result: dict) -> str:
     k = result["k"]
     lines = [
         "=" * 70,
-        f"RESULTADOS — k={k}, alpha(híbrido)={result['alpha']}, "
-        f"k_neighbors={result['k_neighbors']}, usuários avaliados={result['users_evaluated']:,}",
+        ("RESULTADOS PARCIAIS " if result.get("partial") else "RESULTADOS ")
+        + f"— k={k}, alpha(híbrido)={result['alpha']}, "
+        f"k_neighbors={result['k_neighbors']}, "
+        f"usuários processados={result['users_processed']:,}/{result['users_total_planned']:,}",
         "=" * 70,
         "",
         f"Colaborativo — RMSE: {result['collaborative_rmse']}  MAE: {result['collaborative_mae']}  "
@@ -379,6 +436,12 @@ async def main():
                          help="Quantas avaliações manter no treino dos usuários escolhidos pro cold-start sintético.")
     parser.add_argument("--output", default=None,
                          help="Prefixo de arquivo — salva <output>.json (estruturado) e <output>.txt (legível).")
+    parser.add_argument("--checkpoint-path", default="eval_checkpoint.json",
+                         help="Onde salvar o progresso parcial (sobrescrito a cada checkpoint). Default: eval_checkpoint.json na pasta atual.")
+    parser.add_argument("--checkpoint-every", type=int, default=5000,
+                         help="Salva um checkpoint a cada N usuários processados.")
+    parser.add_argument("--no-checkpoint", action="store_true",
+                         help="Desliga o checkpoint periódico (não recomendado em rodadas longas).")
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -423,10 +486,19 @@ async def main():
     train_collection = await materialize_train_collection(real_db, train)
     eval_db = EvalDB(real_db, train_collection)
 
+    checkpoint_path = None if args.no_checkpoint else args.checkpoint_path
+    if checkpoint_path:
+        print(
+            f"[eval] Checkpoint a cada {args.checkpoint_every:,} usuários em '{checkpoint_path}'. "
+            f"Ctrl+C a qualquer momento salva o progresso e encerra com segurança.",
+            flush=True,
+        )
+
     try:
         result = await evaluate(
             eval_db, train, test, k=args.k, alpha=args.alpha, k_neighbors=args.k_neighbors,
             synthetic_cold_users=synthetic_cold_users,
+            checkpoint_path=checkpoint_path, checkpoint_every=args.checkpoint_every,
         )
     finally:
         print(f"[eval] Removendo coleção temporária '{train_collection.name}'...", flush=True)

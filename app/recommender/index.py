@@ -26,6 +26,7 @@ class UserIndex:
         self.movieIds   = movieIds
         self.method      = method
         self._uid_to_row = {uid: i for i, uid in enumerate(userIds)}
+        self._mid_to_col = {mid: i for i, mid in enumerate(movieIds)}
 
     @classmethod
     def build(cls, user_matrix: dict[int, dict[int, float]], method: str) -> "UserIndex":
@@ -88,19 +89,79 @@ class UserIndex:
         print(f"[cache] Índice carregado em {time.perf_counter()-t0:.2f}s", flush=True)
         return cls(m["userIds"], matrix, m["movieIds"], m["method"])
 
-    def find_neighbors_base(self, target_id: int, k: int) -> list[tuple[int, float]]:
-        if target_id not in self._uid_to_row:
-            return []
-        row  = self._uid_to_row[target_id]
-        vec  = self.matrix[row]
-        sims = (self.matrix @ vec.T).toarray().ravel()
-        sims[row] = -2.0
+    def _top_k(self, sims: np.ndarray, k: int) -> list[tuple[int, float]]:
         if k >= len(self.userIds) - 1:
             top_idx = np.argsort(sims)[::-1][:k]
         else:
             top_idx = np.argpartition(sims, -k)[-k:]
             top_idx = top_idx[np.argsort(sims[top_idx])[::-1]]
         return [(self.userIds[i], float(sims[i])) for i in top_idx]
+
+    def find_neighbors_base(self, target_id: int, k: int) -> list[tuple[int, float]]:
+        """
+        Vizinhos usando a linha do usuário-alvo COMO ESTAVA NO STARTUP.
+        Ratings dados depois (delta) não entram nessa conta, e usuário
+        criado depois do startup não tem linha (devolve []). O motor usa
+        `find_neighbors_for_vector` abaixo; este fica por compatibilidade.
+        """
+        if target_id not in self._uid_to_row:
+            return []
+        row  = self._uid_to_row[target_id]
+        vec  = self.matrix[row]
+        sims = (self.matrix @ vec.T).toarray().ravel()
+        sims[row] = -2.0
+        return self._top_k(sims, k)
+
+    def find_neighbors_for_vector(
+        self,
+        target_vec: dict[int, float],
+        k: int,
+        exclude_id=None,
+    ) -> list[tuple[int, float]]:
+        """
+        Vizinhos da base a partir de um vetor de ratings ARBITRÁRIO — o
+        estado atual do usuário-alvo (base + delta) — em vez da linha
+        congelada do startup. Custo igual ao de find_neighbors_base (um
+        produto esparso matriz x vetor), sem reconstruir nada.
+
+        Mantém o mesmo espaço de similaridade das linhas do índice:
+          cosine:  vetor / ||vetor||
+          pearson: (vetor - média) / ||vetor - média||
+        A norma usa TODOS os ratings do alvo, inclusive de filmes que
+        nenhum usuário da base avaliou (sem coluna no índice): eles não
+        contribuem pro produto escalar, mas contam na norma, senão o
+        valor deixaria de ser um cosseno verdadeiro e não seria
+        comparável com as similaridades do delta (_cosine em engine.py).
+        """
+        if not target_vec:
+            return []
+
+        vals = np.fromiter(target_vec.values(), dtype=np.float64, count=len(target_vec))
+        if self.method == "pearson":
+            vals = vals - vals.mean()
+        norm = float(np.sqrt((vals ** 2).sum()))
+        if norm == 0.0:
+            return []
+        vals = vals / norm
+
+        cols, data = [], []
+        for mid, v in zip(target_vec.keys(), vals):
+            col = self._mid_to_col.get(mid)
+            if col is not None:
+                cols.append(col)
+                data.append(v)
+        if not cols:
+            return []
+
+        vec = sp.csr_matrix(
+            (np.array(data, dtype=np.float32),
+             (np.zeros(len(cols), dtype=np.int32), np.array(cols, dtype=np.int32))),
+            shape=(1, len(self.movieIds)),
+        )
+        sims = (self.matrix @ vec.T).toarray().ravel()
+        if exclude_id is not None and exclude_id in self._uid_to_row:
+            sims[self._uid_to_row[exclude_id]] = -2.0
+        return self._top_k(sims, k)
 
 
 def _normalize_rows(m: sp.csr_matrix) -> sp.csr_matrix:
