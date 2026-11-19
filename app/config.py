@@ -38,6 +38,20 @@ class Settings(BaseSettings):
     # (ver app/auth/admin.py). Trocar em produção — vai no header X-Admin-Key.
     admin_api_key: str = "troque_por_uma_chave_de_admin_longa"
 
+    # CORS — origens de navegador autorizadas a chamar a API. Só importa no
+    # build web: no app nativo (iOS/Android) e no Expo Go não existe CORS, por
+    # isso localhost sempre funcionou e o bloqueio só apareceu quando o site
+    # passou a rodar em outro domínio (Vercel). Lista separada por vírgula, com
+    # scheme e sem barra no final — a comparação é literal.
+    cors_origins: str = (
+        "http://localhost:8081,"           # Expo web (dev)
+        "http://localhost:19006,"          # Expo web (SDKs antigos)
+        "https://swiped-ashen.vercel.app"  # produção
+    )
+    # Cada deploy de preview da Vercel ganha uma URL nova
+    # (swiped-<hash>.vercel.app), impossível de listar uma a uma. Vazio desliga.
+    cors_origin_regex: str = r"https://swiped-[a-z0-9-]+\.vercel\.app"
+
     # SMTP para o fluxo de "esqueci minha senha" (app/auth/email.py).
     # Gmail: gere uma "senha de app" em myaccount.google.com/apppasswords —
     # a senha normal da conta não funciona aqui.

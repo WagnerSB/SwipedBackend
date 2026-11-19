@@ -1,10 +1,12 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import admin, ratings, recommendations, tags
 from app.api.auth import router as auth_router
 from app.api.history import router as history_router
+from app.config import settings
 from app.db.connection import close_db, get_db, init_db
 from app.recommender import content, engine, movie_info, popularity
 
@@ -27,6 +29,21 @@ app = FastAPI(
     description="API de recomendação híbrida (colaborativa + conteúdo + popularidade) com autenticação JWT e histórico.",
     version="3.3.0",
     lifespan=lifespan,
+)
+
+# CORS: sem isso o navegador bloqueia o app web (Vercel) de chamar a API, com
+# "No 'Access-Control-Allow-Origin' header" no preflight OPTIONS. No app nativo
+# não existe CORS, então o problema só apareceu depois do build web.
+# allow_credentials fica False porque a autenticação usa Bearer token no header
+# Authorization — não há cookie envolvido.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip()],
+    allow_origin_regex=settings.cors_origin_regex or None,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    allow_credentials=False,
+    max_age=600,
 )
 
 # Rotas públicas
