@@ -55,8 +55,8 @@ como se fossem novos — não é um filtro de métrica depois do fato.
 
 Uso (rodar de dentro da raiz do backend, pra "app" ser importável):
     python evaluate_models.py --sample-users 2000
-    python evaluate_models.py --k 10 --alpha 0.9
-    python evaluate_models.py --output resultados_tcc2
+    python evaluate_models.py --k 10 --alpha 0.7
+    python evaluate_models.py --output results/final/resultados_full_v2
     python evaluate_models.py --synthetic-cold-fraction 0.1 --synthetic-cold-given-n 3
 """
 
@@ -65,6 +65,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import random
 import shutil
 import sys
@@ -201,11 +202,35 @@ def precision_recall_at_k(recommended: list[int], relevant: set[int], k: int) ->
     return precision, recall
 
 
-def rmse_mae(pairs: list[tuple[float, float]]) -> tuple[float, float]:
-    if not pairs:
+def _rmse_mae(stats: dict) -> tuple[float, float]:
+    """
+    RMSE/MAE a partir de acumuladores (sum_err2, sum_abs, n) em vez da lista
+    de pares — mesma conta, mas cabe no arquivo de retomada (--resume).
+    """
+    n = stats["n"]
+    if not n:
         return float("nan"), float("nan")
-    errors = np.array([pred - true for pred, true in pairs])
-    return float(np.sqrt(np.mean(errors ** 2))), float(np.mean(np.abs(errors)))
+    return math.sqrt(stats["sum_err2"] / n), stats["sum_abs"] / n
+
+
+# ---------------------------------------------------------------------------
+# Acumuladores incrementais (médias são sum/n) — persistidos no estado
+# ---------------------------------------------------------------------------
+
+def _acc_new() -> dict[str, list]:
+    return {"precision": [0.0, 0], "recall": [0.0, 0]}
+
+
+def _acc_add(acc: dict[str, list], precision: float, recall: float) -> None:
+    acc["precision"][0] += precision
+    acc["precision"][1] += 1
+    acc["recall"][0]    += recall
+    acc["recall"][1]    += 1
+
+
+def _acc_mean(pair: list) -> float | None:
+    total, n = pair
+    return round(total / n, 4) if n else None
 
 
 # ---------------------------------------------------------------------------
@@ -214,18 +239,52 @@ def rmse_mae(pairs: list[tuple[float, float]]) -> tuple[float, float]:
 
 def _summarize_metric(m: dict) -> dict:
     return {
-        "precision_at_k": round(float(np.mean(m["precision"])), 4) if m["precision"] else None,
-        "recall_at_k":    round(float(np.mean(m["recall"])), 4) if m["recall"] else None,
+        "precision_at_k": _acc_mean(m["precision"]),
+        "recall_at_k":    _acc_mean(m["recall"]),
     }
 
 
+# ---------------------------------------------------------------------------
+# Estado em disco — permite retomar uma rodada interrompida (--resume)
+# ---------------------------------------------------------------------------
+
+def _load_state(path: str, signature: dict) -> dict | None:
+    p = Path(path)
+    if not p.exists():
+        print(f"[eval] Nenhum estado em '{path}' — rodada começa do zero.", flush=True)
+        return None
+    with open(p, encoding="utf-8") as f:
+        state = json.load(f)
+
+    saved = state.get("signature", {})
+    diff = {k: (saved.get(k), v) for k, v in signature.items() if saved.get(k) != v}
+    if diff:
+        detalhes = "\n".join(f"  {k}: checkpoint={a!r} / atual={b!r}" for k, (a, b) in diff.items())
+        raise SystemExit(
+            f"[eval] Não dá pra retomar de '{path}': foi gerado com outra configuração ou outros dados.\n"
+            f"{detalhes}\n"
+            f"Apague o checkpoint/estado ou use outro --checkpoint-path/--output."
+        )
+
+    print(f"[eval] Estado carregado de '{path}': {len(state['users']):,} usuários já avaliados.", flush=True)
+    return state
+
+
+def _save_state(path: str, state: dict) -> None:
+    p   = Path(path)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    tmp.replace(p)  # troca atômica: nunca deixa o estado pela metade
+
+
 def _build_result(
-    metrics, cold_metrics, given_n_metrics, recommended_sets, rmse_pairs, total_movies,
+    metrics, cold_metrics, given_n_metrics, recommended_sets, rmse_stats, total_movies,
     k, alpha, k_neighbors, users_processed, users_total, cold_start_users, synthetic_cold_total,
     partial: bool,
 ) -> dict:
     names = tuple(metrics.keys())
-    rmse, mae = rmse_mae(rmse_pairs)
+    rmse, mae = _rmse_mae(rmse_stats)
     result = {
         "partial": partial,  # True = interrompido no meio (Ctrl+C ou checkpoint periódico), não é a rodada final
         "users_processed": users_processed,
@@ -237,7 +296,7 @@ def _build_result(
         "synthetic_cold_users": synthetic_cold_total,
         "collaborative_rmse": None if np.isnan(rmse) else round(rmse, 4),
         "collaborative_mae":  None if np.isnan(mae) else round(mae, 4),
-        "n_rmse_predictions": len(rmse_pairs),
+        "n_rmse_predictions": rmse_stats["n"],
         "models": {},
     }
     for name in names:
@@ -261,6 +320,8 @@ async def evaluate(
     eval_db, train: dict, test: dict, k: int, alpha: float, k_neighbors: int,
     synthetic_cold_users: set | None = None,
     checkpoint_path: str | None = None, checkpoint_every: int = 5000,
+    state_path: str | None = None, resume_state: dict | None = None,
+    signature: dict | None = None,
 ) -> dict:
     synthetic_cold_users = synthetic_cold_users or set()
 
@@ -274,36 +335,70 @@ async def evaluate(
     await popularity.startup(eval_db)
 
     names = ("popularity", "collaborative", "content", "hybrid")
-    metrics       = {n: {"precision": [], "recall": []} for n in names}
-    cold_metrics  = {n: {"precision": [], "recall": []} for n in names}
-    given_n_metrics = {n: {"precision": [], "recall": []} for n in names}
+    metrics          = {n: _acc_new() for n in names}
+    cold_metrics     = {n: _acc_new() for n in names}
+    given_n_metrics  = {n: _acc_new() for n in names}
     recommended_sets = {n: set() for n in names}
-    rmse_pairs: list[tuple[float, float]] = []
+    rmse_stats = {"n": 0, "sum_err2": 0.0, "sum_abs": 0.0}
+    processed_ids: list = []
+    cold_done  = 0
+    given_done = 0
+    done: set = set()
 
     total_movies = len(content.state.movie_ids)
     test_users = [u for u in test if u in train]
-    print(f"[eval] Avaliando {len(test_users):,} usuários...", flush=True)
 
-    def _checkpoint(i_done: int, partial: bool) -> dict:
-        n_cold_so_far = sum(
-            1 for u in test_users[:i_done] if len(train[u]) <= COLD_START_MAX_RATINGS
+    if resume_state:
+        processed_ids = list(resume_state["users"])
+        done          = set(processed_ids)
+        cold_done     = int(resume_state["cold_done"])
+        given_done    = int(resume_state["given_done"])
+        rmse_stats    = dict(resume_state["rmse"])
+        for name in names:
+            metrics[name]          = resume_state["acc"][name]
+            cold_metrics[name]     = resume_state["acc_cold"][name]
+            given_n_metrics[name]  = resume_state["acc_given"][name]
+            recommended_sets[name] = set(resume_state["coverage"][name])
+        print(
+            f"[eval] Retomando de {len(processed_ids):,}/{len(test_users):,} usuários — "
+            f"faltam {len(test_users) - len(processed_ids):,}.",
+            flush=True,
         )
+    else:
+        print(f"[eval] Avaliando {len(test_users):,} usuários...", flush=True)
+
+    def _snapshot(partial: bool) -> dict:
         result = _build_result(
-            metrics, cold_metrics, given_n_metrics, recommended_sets, rmse_pairs, total_movies,
+            metrics, cold_metrics, given_n_metrics, recommended_sets, rmse_stats, total_movies,
             k, alpha, k_neighbors,
-            users_processed=i_done, users_total=len(test_users),
-            cold_start_users=n_cold_so_far,
-            synthetic_cold_total=len(synthetic_cold_users & set(test_users[:i_done])),
+            users_processed=len(processed_ids), users_total=len(test_users),
+            cold_start_users=cold_done,
+            synthetic_cold_total=given_done,
             partial=partial,
         )
         if checkpoint_path:
             with open(checkpoint_path, "w", encoding="utf-8") as f:
                 json.dump(result, f, ensure_ascii=False, indent=2)
+        if state_path:
+            _save_state(state_path, {
+                "signature":  signature or {},
+                "users":      processed_ids,
+                "cold_done":  cold_done,
+                "given_done": given_done,
+                "rmse":       rmse_stats,
+                "acc":        metrics,
+                "acc_cold":   cold_metrics,
+                "acc_given":  given_n_metrics,
+                "coverage":   {n: sorted(recommended_sets[n]) for n in names},
+                "updated":    int(time.time()),
+            })
         return result
 
-    i = 0
     try:
-        for i, uid in enumerate(test_users):
+        for uid in test_users:
+            if uid in done:
+                continue
+
             seen     = set(train[uid].keys())
             relevant = {mid for mid, r in test[uid].items() if r >= RELEVANCE_THRESHOLD}
             is_cold  = len(train[uid]) <= COLD_START_MAX_RATINGS
@@ -315,9 +410,11 @@ async def evaluate(
             # --- colaborativo: engine.cf_scores() = a mesma função que hybrid.py usa ---
             cf_scores = engine.cf_scores(uid, k=k_neighbors)
             cf_rec = [m for m, _ in sorted(cf_scores.items(), key=lambda x: x[1], reverse=True)][:k]
-            for mid, true_rating in test[uid].items():
-                if mid in cf_scores:
-                    rmse_pairs.append((cf_scores[mid], true_rating))
+            user_rmse: list[tuple[float, float]] = [
+                (cf_scores[mid], true_rating)
+                for mid, true_rating in test[uid].items()
+                if mid in cf_scores
+            ]
 
             # --- conteúdo: content.profile_scores() = a mesma função que hybrid.py usa ---
             cb_scores = await content.profile_scores(eval_db, uid)
@@ -332,42 +429,49 @@ async def evaluate(
                 ("content", cb_rec), ("hybrid", hy_rec),
             ):
                 p, r_ = precision_recall_at_k(rec, relevant, k)
-                metrics[name]["precision"].append(p)
-                metrics[name]["recall"].append(r_)
+                _acc_add(metrics[name], p, r_)
                 recommended_sets[name].update(rec)
                 if is_cold:
-                    cold_metrics[name]["precision"].append(p)
-                    cold_metrics[name]["recall"].append(r_)
+                    _acc_add(cold_metrics[name], p, r_)
                 if is_given_n:
-                    given_n_metrics[name]["precision"].append(p)
-                    given_n_metrics[name]["recall"].append(r_)
+                    _acc_add(given_n_metrics[name], p, r_)
 
-            if (i + 1) % 500 == 0:
-                print(f"[eval] {i+1:,}/{len(test_users):,} usuários avaliados...", flush=True)
+            # Só contabiliza o usuário depois de TODAS as métricas dele: um Ctrl+C
+            # no meio de um await não deixa meio usuário contado (e o retomar pula ele).
+            for pred, true in user_rmse:
+                rmse_stats["n"]        += 1
+                rmse_stats["sum_err2"] += (pred - true) ** 2
+                rmse_stats["sum_abs"]  += abs(pred - true)
+            processed_ids.append(uid)
+            done.add(uid)
+            if is_cold:
+                cold_done += 1
+            if is_given_n:
+                given_done += 1
 
-            if checkpoint_path and (i + 1) % checkpoint_every == 0:
-                _checkpoint(i + 1, partial=True)
-                print(f"[eval] Checkpoint salvo em '{checkpoint_path}' ({i+1:,} usuários).", flush=True)
+            n_done = len(processed_ids)
+            if n_done % 500 == 0:
+                print(f"[eval] {n_done:,}/{len(test_users):,} usuários avaliados...", flush=True)
+
+            if (checkpoint_path or state_path) and n_done % checkpoint_every == 0:
+                _snapshot(partial=True)
+                print(f"[eval] Checkpoint salvo ({n_done:,} usuários) — pode retomar com --resume.", flush=True)
 
     except KeyboardInterrupt:
+        n_done = len(processed_ids)
         print(
-            f"\n[eval] Interrompido em {i:,}/{len(test_users):,} usuários. "
+            f"\n[eval] Interrompido em {n_done:,}/{len(test_users):,} usuários. "
             f"Salvando o que já foi processado...",
             flush=True,
         )
-        result = _checkpoint(i, partial=True)
+        result = _snapshot(partial=True)
         if checkpoint_path:
             print(f"[eval] Resultado parcial salvo em '{checkpoint_path}'.", flush=True)
+        if state_path:
+            print(f"[eval] Estado salvo em '{state_path}' — retome com --resume.", flush=True)
         return result
 
-    return _build_result(
-        metrics, cold_metrics, given_n_metrics, recommended_sets, rmse_pairs, total_movies,
-        k, alpha, k_neighbors,
-        users_processed=len(test_users), users_total=len(test_users),
-        cold_start_users=sum(1 for u in test_users if len(train[u]) <= COLD_START_MAX_RATINGS),
-        synthetic_cold_total=len(synthetic_cold_users & set(test_users)),
-        partial=False,
-    )
+    return _snapshot(partial=False)
 
 
 def format_report(result: dict) -> str:
@@ -437,7 +541,11 @@ async def main():
     parser.add_argument("--output", default=None,
                          help="Prefixo de arquivo — salva <output>.json (estruturado) e <output>.txt (legível).")
     parser.add_argument("--checkpoint-path", default="eval_checkpoint.json",
-                         help="Onde salvar o progresso parcial (sobrescrito a cada checkpoint). Default: eval_checkpoint.json na pasta atual.")
+                         help="Onde salvar o resultado parcial (sobrescrito a cada checkpoint). Default: eval_checkpoint.json na pasta atual.")
+    parser.add_argument("--state-path", default=None,
+                         help="Arquivo de estado para retomada (default: <checkpoint-path>.state.json).")
+    parser.add_argument("--resume", action="store_true",
+                         help="Retoma de onde parou usando o --state-path (valida config/dados antes).")
     parser.add_argument("--checkpoint-every", type=int, default=5000,
                          help="Salva um checkpoint a cada N usuários processados.")
     parser.add_argument("--no-checkpoint", action="store_true",
@@ -453,6 +561,29 @@ async def main():
 
     client  = AsyncIOMotorClient(args.mongodb_url)
     real_db = client[args.mongodb_db]
+
+    checkpoint_path = None if args.no_checkpoint else args.checkpoint_path
+
+    # Assinatura do run: se qualquer item mudar, retomar produziria número inválido
+    signature = {
+        "db":                      args.mongodb_db,
+        "cache_key":               await engine._make_cache_key(real_db, settings.rec_method),
+        "movies":                  await real_db.movies.count_documents({}),
+        "sample_users":            args.sample_users,
+        "seed":                    args.seed,
+        "test_fraction":           args.test_fraction,
+        "k":                       args.k,
+        "alpha":                   args.alpha,
+        "k_neighbors":             args.k_neighbors,
+        "cf_damping":              float(getattr(settings, "cf_damping", 1.0)),
+        "synthetic_cold_fraction": args.synthetic_cold_fraction,
+        "synthetic_cold_given_n":  args.synthetic_cold_given_n,
+    }
+
+    state_path = args.state_path or (f"{checkpoint_path}.state.json" if checkpoint_path else None)
+    if args.resume and not state_path:
+        raise SystemExit("[eval] --resume precisa de checkpoint habilitado (ou de --state-path).")
+    resume_state = _load_state(state_path, signature) if (args.resume and state_path) else None
 
     print("[eval] Carregando ratings...", flush=True)
     ratings_docs = await real_db.ratings.find({}, projection={"_id": 0}).to_list(length=None)
@@ -499,6 +630,7 @@ async def main():
             eval_db, train, test, k=args.k, alpha=args.alpha, k_neighbors=args.k_neighbors,
             synthetic_cold_users=synthetic_cold_users,
             checkpoint_path=checkpoint_path, checkpoint_every=args.checkpoint_every,
+            state_path=state_path, resume_state=resume_state, signature=signature,
         )
     finally:
         print(f"[eval] Removendo coleção temporária '{train_collection.name}'...", flush=True)

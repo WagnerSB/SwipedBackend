@@ -1,0 +1,51 @@
+{
+  "partial": false,
+  "users_processed": 200952,
+  "users_total_planned": 200952,
+  "k": 10,
+  "alpha": 0.7,
+  "k_neighbors": 50,
+  "cold_start_users": 20095,
+  "synthetic_cold_users": 20095,
+  "collaborative_rmse": 1.023,
+  "collaborative_mae": 0.8112,
+  "n_rmse_predictions": 5301144,
+  "models": {
+    "popularity": {
+      "precision_at_k": 0.0592,
+      "recall_at_k": 0.0503,
+      "coverage": 0.0008,
+      "cold_precision_at_k": 0.0409,
+      "cold_recall_at_k": 0.0401,
+      "given_n_precision_at_k": 0.0409,
+      "given_n_recall_at_k": 0.0401
+    },
+    "collaborative": {
+      "precision_at_k": 0.2081,
+      "recall_at_k": 0.1995,
+      "coverage": 0.0618,
+      "cold_precision_at_k": 0.0386,
+      "cold_recall_at_k": 0.0447,
+      "given_n_precision_at_k": 0.0386,
+      "given_n_recall_at_k": 0.0447
+    },
+    "content": {
+      "precision_at_k": 0.0862,
+      "recall_at_k": 0.0747,
+      "coverage": 0.1764,
+      "cold_precision_at_k": 0.019,
+      "cold_recall_at_k": 0.0206,
+      "given_n_precision_at_k": 0.019,
+      "given_n_recall_at_k": 0.0206
+    },
+    "hybrid": {
+      "precision_at_k": 0.2158,
+      "recall_at_k": 0.2056,
+      "coverage": 0.0602,
+      "cold_precision_at_k": 0.0442,
+      "cold_recall_at_k": 0.052,
+      "given_n_precision_at_k": 0.0442,
+      "given_n_recall_at_k": 0.052
+    }
+  }
+}

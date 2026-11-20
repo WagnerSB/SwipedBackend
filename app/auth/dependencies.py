@@ -34,7 +34,7 @@ async def get_current_user(
     if not user_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token inválido ou expirado.",
+            detail="Faça login novamente.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 

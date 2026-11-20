@@ -10,8 +10,16 @@ class Settings(BaseSettings):
     cache_dir:        str = ".rec_cache"
     delta_path:       str = ".rec_cache/delta.jsonl"
     rec_method:       str = "cosine"
-    rec_k_neighbors:  int = 20
+    # k_neighbors=50 e cf_damping=80: valores escolhidos na varredura
+    # k x lambda x alpha (sweep_10k_v2) - P@10 do hibrido foi de ~0.13
+    # (k=20, lambda=1) para 0.2007, com k=50/lambda=80/alpha=0.7.
+    # cf_damping e o lambda do damping em engine._predict:
+    #     previsao = (S sim*r + lambda*mu) / (S|sim| + lambda)
+    # lambda=0 = media ponderada antiga; lambda alto encolhe a previsao
+    # em direcao a media global (melhora P@10, piora RMSE).
+    rec_k_neighbors:  int = 50
     rec_top_n:        int = 10
+    cf_damping:       float = 80.0
     delta_max_size:   int = 500_000
 
     # motor content-based - pesos do vetor TF-IDF (gênero + tags + sinopse).
@@ -27,7 +35,8 @@ class Settings(BaseSettings):
     # motor híbrido - peso do colaborativo na combinação linear com conteúdo.
     # 1.0 = só colaborativo, 0.0 = só conteúdo. Pode ser sobrescrito por
     # requisição via ?alpha= na rota.
-    hybrid_alpha: float = 0.9
+    # 0.7 = melhor alpha para k=50 na varredura (era 0.9)
+    hybrid_alpha: float = 0.7
 
     jwt_secret:         str = "valor_secreto_longo"
     jwt_algorithm:      str = "HS256"
@@ -44,8 +53,6 @@ class Settings(BaseSettings):
     # passou a rodar em outro domínio (Vercel). Lista separada por vírgula, com
     # scheme e sem barra no final — a comparação é literal.
     cors_origins: str = (
-        "http://localhost:8081,"           # Expo web (dev)
-        "http://localhost:19006,"          # Expo web (SDKs antigos)
         "https://swiped-ashen.vercel.app"  # produção
     )
     # Cada deploy de preview da Vercel ganha uma URL nova

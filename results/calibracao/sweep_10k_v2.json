@@ -1,0 +1,269 @@
+{
+  "partial": false,
+  "users_processed": 10000,
+  "users_total_planned": 10000,
+  "top_n": 10,
+  "global_mean": 3.5449,
+  "grid": {
+    "neighbors": [
+      20,
+      50
+    ],
+    "lambda": [
+      30.0,
+      50.0,
+      80.0
+    ],
+    "alpha": [
+      0.6,
+      0.7
+    ]
+  },
+  "current": {
+    "neighbors": 20,
+    "lambda": 1.0,
+    "alpha": 0.9
+  },
+  "cf_fora_do_catalogo": 0,
+  "baselines": {
+    "popularity": {
+      "precision_at_k": 0.0759,
+      "recall_at_k": 0.0693,
+      "coverage": 0.0007,
+      "given_n_precision_at_k": 0.05,
+      "given_n_recall_at_k": 0.0495
+    },
+    "content": {
+      "precision_at_k": 0.0853,
+      "recall_at_k": 0.074,
+      "coverage": 0.0633,
+      "given_n_precision_at_k": 0.0166,
+      "given_n_recall_at_k": 0.0176
+    }
+  },
+  "collaborative": [
+    {
+      "neighbors": 20,
+      "lambda": 30.0,
+      "precision_at_k": 0.1754,
+      "recall_at_k": 0.1699,
+      "coverage": 0.0197,
+      "given_n_precision_at_k": 0.055,
+      "given_n_recall_at_k": 0.0644,
+      "rmse": 1.0163,
+      "mae": 0.8084,
+      "n_predictions": 244893
+    },
+    {
+      "neighbors": 20,
+      "lambda": 50.0,
+      "precision_at_k": 0.1766,
+      "recall_at_k": 0.171,
+      "coverage": 0.0196,
+      "given_n_precision_at_k": 0.0549,
+      "given_n_recall_at_k": 0.064,
+      "rmse": 1.0223,
+      "mae": 0.8138,
+      "n_predictions": 244893
+    },
+    {
+      "neighbors": 20,
+      "lambda": 80.0,
+      "precision_at_k": 0.1773,
+      "recall_at_k": 0.1717,
+      "coverage": 0.0195,
+      "given_n_precision_at_k": 0.0549,
+      "given_n_recall_at_k": 0.064,
+      "rmse": 1.0261,
+      "mae": 0.8172,
+      "n_predictions": 244893
+    },
+    {
+      "neighbors": 50,
+      "lambda": 30.0,
+      "precision_at_k": 0.1858,
+      "recall_at_k": 0.1795,
+      "coverage": 0.0101,
+      "given_n_precision_at_k": 0.0714,
+      "given_n_recall_at_k": 0.0888,
+      "rmse": 1.0131,
+      "mae": 0.8025,
+      "n_predictions": 269925
+    },
+    {
+      "neighbors": 50,
+      "lambda": 50.0,
+      "precision_at_k": 0.1875,
+      "recall_at_k": 0.1812,
+      "coverage": 0.01,
+      "given_n_precision_at_k": 0.0711,
+      "given_n_recall_at_k": 0.0885,
+      "rmse": 1.0221,
+      "mae": 0.8109,
+      "n_predictions": 269925
+    },
+    {
+      "neighbors": 50,
+      "lambda": 80.0,
+      "precision_at_k": 0.1886,
+      "recall_at_k": 0.1822,
+      "coverage": 0.01,
+      "given_n_precision_at_k": 0.0712,
+      "given_n_recall_at_k": 0.0885,
+      "rmse": 1.0282,
+      "mae": 0.8165,
+      "n_predictions": 269925
+    }
+  ],
+  "hybrid": [
+    {
+      "neighbors": 50,
+      "lambda": 80.0,
+      "alpha": 0.7,
+      "precision_at_k": 0.2007,
+      "recall_at_k": 0.192,
+      "coverage": 0.0129,
+      "given_n_precision_at_k": 0.0707,
+      "given_n_recall_at_k": 0.0894,
+      "delta_vs_best": 0.0,
+      "ci95_vs_best": 0.0
+    },
+    {
+      "neighbors": 50,
+      "lambda": 50.0,
+      "alpha": 0.7,
+      "precision_at_k": 0.1998,
+      "recall_at_k": 0.1913,
+      "coverage": 0.013,
+      "given_n_precision_at_k": 0.0706,
+      "given_n_recall_at_k": 0.0891,
+      "delta_vs_best": -0.0008,
+      "ci95_vs_best": 0.0003
+    },
+    {
+      "neighbors": 50,
+      "lambda": 30.0,
+      "alpha": 0.7,
+      "precision_at_k": 0.1989,
+      "recall_at_k": 0.1901,
+      "coverage": 0.013,
+      "given_n_precision_at_k": 0.0701,
+      "given_n_recall_at_k": 0.0883,
+      "delta_vs_best": -0.0018,
+      "ci95_vs_best": 0.0004
+    },
+    {
+      "neighbors": 50,
+      "lambda": 80.0,
+      "alpha": 0.6,
+      "precision_at_k": 0.1984,
+      "recall_at_k": 0.1904,
+      "coverage": 0.0164,
+      "given_n_precision_at_k": 0.0679,
+      "given_n_recall_at_k": 0.0861,
+      "delta_vs_best": -0.0023,
+      "ci95_vs_best": 0.0009
+    },
+    {
+      "neighbors": 50,
+      "lambda": 50.0,
+      "alpha": 0.6,
+      "precision_at_k": 0.1977,
+      "recall_at_k": 0.1897,
+      "coverage": 0.0164,
+      "given_n_precision_at_k": 0.068,
+      "given_n_recall_at_k": 0.0862,
+      "delta_vs_best": -0.003,
+      "ci95_vs_best": 0.0009
+    },
+    {
+      "neighbors": 50,
+      "lambda": 30.0,
+      "alpha": 0.6,
+      "precision_at_k": 0.1967,
+      "recall_at_k": 0.1892,
+      "coverage": 0.0164,
+      "given_n_precision_at_k": 0.068,
+      "given_n_recall_at_k": 0.0859,
+      "delta_vs_best": -0.004,
+      "ci95_vs_best": 0.0009
+    },
+    {
+      "neighbors": 20,
+      "lambda": 80.0,
+      "alpha": 0.6,
+      "precision_at_k": 0.1931,
+      "recall_at_k": 0.1847,
+      "coverage": 0.0217,
+      "given_n_precision_at_k": 0.0581,
+      "given_n_recall_at_k": 0.0681,
+      "delta_vs_best": -0.0075,
+      "ci95_vs_best": 0.0015
+    },
+    {
+      "neighbors": 20,
+      "lambda": 80.0,
+      "alpha": 0.7,
+      "precision_at_k": 0.1931,
+      "recall_at_k": 0.1851,
+      "coverage": 0.0199,
+      "given_n_precision_at_k": 0.0603,
+      "given_n_recall_at_k": 0.0688,
+      "delta_vs_best": -0.0076,
+      "ci95_vs_best": 0.0014
+    },
+    {
+      "neighbors": 20,
+      "lambda": 50.0,
+      "alpha": 0.6,
+      "precision_at_k": 0.1927,
+      "recall_at_k": 0.1845,
+      "coverage": 0.0217,
+      "given_n_precision_at_k": 0.058,
+      "given_n_recall_at_k": 0.0681,
+      "delta_vs_best": -0.008,
+      "ci95_vs_best": 0.0015
+    },
+    {
+      "neighbors": 20,
+      "lambda": 50.0,
+      "alpha": 0.7,
+      "precision_at_k": 0.1926,
+      "recall_at_k": 0.1848,
+      "coverage": 0.0199,
+      "given_n_precision_at_k": 0.0603,
+      "given_n_recall_at_k": 0.0688,
+      "delta_vs_best": -0.0081,
+      "ci95_vs_best": 0.0014
+    },
+    {
+      "neighbors": 20,
+      "lambda": 30.0,
+      "alpha": 0.6,
+      "precision_at_k": 0.1919,
+      "recall_at_k": 0.1841,
+      "coverage": 0.0217,
+      "given_n_precision_at_k": 0.0579,
+      "given_n_recall_at_k": 0.068,
+      "delta_vs_best": -0.0087,
+      "ci95_vs_best": 0.0015
+    },
+    {
+      "neighbors": 20,
+      "lambda": 30.0,
+      "alpha": 0.7,
+      "precision_at_k": 0.1919,
+      "recall_at_k": 0.184,
+      "coverage": 0.0199,
+      "given_n_precision_at_k": 0.0604,
+      "given_n_recall_at_k": 0.0686,
+      "delta_vs_best": -0.0087,
+      "ci95_vs_best": 0.0014
+    }
+  ],
+  "best_hybrid": {
+    "neighbors": 50,
+    "lambda": 80.0,
+    "alpha": 0.7
+  }
+}
