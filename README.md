@@ -1,281 +1,275 @@
-# Backend — Recomendação de Filmes
+# SwipedBackend
 
-Documentação completa da API: FastAPI + MongoDB (Motor, async), autenticação JWT, histórico de swipe, e os 4 motores de recomendação (colaborativo, conteúdo, popularidade, híbrido).
+API de recomendação híbrida de filmes do TCC **Swiped**, um aplicativo mobile de recomendação de filmes com interface de deslizar, desenvolvido em Ciência da Computação no IFSul, Câmpus Passo Fundo.
 
----
+A API expõe autenticação JWT, histórico de swipes e quatro motores de recomendação (colaborativo, baseado em conteúdo, popularidade e híbrido) sobre o dataset MovieLens ml-32m.
 
-## 1. Visão geral
+> TCC finalizado em 2026, nota 10. Orientadora, Profa. Dra. Carmem Vera Scorsatto (IFSUL, Câmpus Passo Fundo).
+
+Frontend, app React Native/Expo, em [WagnerSB/Swiped](https://github.com/WagnerSB/Swiped)
+
+![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white) ![MongoDB](https://img.shields.io/badge/MongoDB-47A248?style=for-the-badge&logo=mongodb&logoColor=white) ![NumPy](https://img.shields.io/badge/NumPy-013243?style=for-the-badge&logo=numpy&logoColor=white) ![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?style=for-the-badge&logo=scikitlearn&logoColor=white)
+
+## O modelo híbrido
+
+O motor híbrido (`app/recommender/hybrid.py`) combina, por filme candidato, o score colaborativo e o score de conteúdo, cada um normalizado por min-max antes de somar, porque as escalas são diferentes (nota prevista de cerca de 1 a 5 e similaridade de cosseno de cerca de 0 a 1).
 
 ```
-Cliente (app mobile / Swagger)
-        │
-        ▼
-   FastAPI (app/main.py)
-        │
-   ┌────┴────────────────────────────┐
-   │                                  │
-Auth (JWT)                    Motores de recomendação
-   │                          (em memória, RAM do processo)
-   ▼                                  │
-MongoDB  ◄────────────────────────────┘
-(users, ratings, tags, history, movies)
+score = alpha * colaborativo_norm + (1 - alpha) * conteúdo_norm
 ```
 
-Os motores de recomendação **não consultam o Mongo a cada requisição** (exceto o híbrido, que busca os ratings do usuário sob demanda) — eles carregam o catálogo/índice inteiro pra memória no `startup()` da API e ficam servidos daí. Por isso, sempre que os dados mudam em volume relevante (importação de filmes/tags/ratings novos), é preciso chamar o `/admin/*/rebuild` correspondente (ou reiniciar a API) pra os motores enxergarem os dados novos.
+- `alpha = 1,0` equivale ao colaborativo puro. `alpha = 0,0` equivale ao conteúdo puro.
+- Padrão, `HYBRID_ALPHA = 0,7`, sobrescrevível por requisição com `?alpha=`.
+- A resposta indica o caminho usado em `source`. Os valores possíveis são `hybrid`, `popularity_cold_start` ou `popularity_no_candidates`.
 
-### Stack
-- **FastAPI** — framework HTTP
-- **Motor** — driver MongoDB assíncrono
-- **Pydantic / pydantic-settings** — validação de schema e configuração via `.env`
-- **python-jose** — JWT
-- **bcrypt** — hash de senha
-- **scikit-learn / scipy / numpy** — TF-IDF, similaridade de cosseno, matrizes esparsas (motores de conteúdo e colaborativo)
-- **pandas** — só nos scripts de importação (`scripts/`), não na API em si
+### Colaborativo (`app/recommender/engine.py`)
 
-### Como rodar
-```bash
-pip install -r app/requirements.txt
-# configurar .env (ou usar os defaults) — ver seção Configuração
-uvicorn app.main:app --reload
-```
-Swagger interativo sobe em `http://localhost:8000/docs`.
+- Vizinhos por similaridade, cosseno por padrão (`REC_METHOD=cosine`, ou `pearson`).
+- Matriz usuário-filme esparsa, com índice em memória e cache em disco (`.rec_cache`), e um buffer de delta (`.rec_cache/delta.jsonl`) para swipes novos valerem sem rebuild completo.
+- Top-K vizinhos com `k = 50` (`REC_K_NEIGHBORS`), predição com média suavizada (damping, `CF_DAMPING = 80`).
+- Usuários novos no MongoDB (ObjectId, string) e usuários importados do MovieLens (id numérico) coexistem. O tipo do id é normalizado pela rota.
 
----
+### Conteúdo (`app/recommender/content.py`)
 
-## 2. Estrutura de pastas
+- TF-IDF em três blocos separados. Gênero com peso 0,1, tags de usuário agregadas por filme com peso 0,8 e sinopse com o restante. Similaridade de cosseno.
+- Desconto de confiança para filmes com pouco metadado (`CONTENT_MIN_TERMS = 3`). Filmes com poucos termos não ganham similaridade inflada.
+- O perfil do usuário é a soma ponderada dos vetores dos filmes com nota maior ou igual a 3,0 (`LIKE_THRESHOLD`).
+
+### Popularidade (`app/recommender/popularity.py`)
+
+- Média bayesiana, a mesma ideia do "weighted rating" do IMDb. Ela equilibra a nota média do filme com o volume de avaliações. O `m` é o percentil 90 do número de votos (`POPULARITY_MIN_COUNT_QUANTILE = 0,90`).
+- É o fallback de cold-start e o aquecimento do app para usuários novos.
+
+### Cold-start
+
+Usuário sem avaliações, ou sem candidatos nos dois motores, cai no ranking de popularidade. Cada swipe vira um rating derivado. `liked` vale 5, `saved` vale 4, `not_interested` vale 2 e `disliked` vale 1. `POST /history` grava o swipe, sincroniza o rating na coleção `ratings` e acrescenta ao delta.
+
+## Dados e limpeza
+
+A base é o MovieLens ml-32m, complementada por metadados de filmes do TMDB (pôster, sinopse, ano, duração e nota média). Antes da avaliação, os dados passaram por limpeza.
+
+- Alguns filmes estavam com o título no lugar errado e outros campos errados. Os registros problemáticos foram removidos e ficaram só os filmes limpos.
+- As avaliações órfãs, aquelas cujo filme não consta no catálogo consolidado, também foram removidas.
+- O catálogo final tem 85.999 filmes. A base ficou com 31.869.693 avaliações e 200.952 usuários com ao menos 5 avaliações. Esses números são os mesmos da monografia e de `results/README.md`.
+
+Para a avaliação, cada usuário teve 80% do histórico em treino e 20% em teste, com semente fixa 42, o que resultou em 5.301.144 avaliações de teste. Um item foi considerado relevante com nota igual ou superior a 4,0. As listas tiveram 10 recomendações e excluíram os itens já presentes no treino do usuário.
+
+
+## Estrutura
 
 ```
 app/
-├── main.py                 # cria o FastAPI, registra rotas, startup/shutdown
-├── config.py                # Settings (env vars + defaults)
-├── auth/
-│   ├── security.py          # hash de senha (bcrypt) + JWT (jose)
-│   └── dependencies.py      # get_current_user (valida Bearer token)
-├── db/
-│   ├── connection.py        # cliente Motor, criação de índices
-│   └── models.py            # factories de documentos (schema de referência)
-├── api/
-│   ├── auth.py               # /auth/*
-│   ├── ratings.py            # /ratings/*
-│   ├── tags.py                # /tags/*
-│   ├── history.py            # /history/*
-│   ├── recommendations.py    # /recommendations/* (os 4 motores)
-│   └── admin.py               # /admin/*
-└── recommender/
-    ├── engine.py              # motor colaborativo
-    ├── content.py             # motor de conteúdo (TF-IDF)
-    ├── popularity.py          # motor de popularidade (bayesian average)
-    ├── hybrid.py               # motor híbrido (combina os 3 acima)
-    ├── index.py                # estrutura de vizinhos do colaborativo
-    └── delta.py                 # buffer de ratings novos (colaborativo)
-
+  main.py                  # FastAPI, CORS, lifespan (startup dos motores), /health
+  config.py                # Settings (variáveis de ambiente e defaults)
+  auth/
+    security.py            # hash bcrypt (truncado em 72 bytes) e JWT
+    dependencies.py        # get_current_user (Bearer <token>)
+    email.py               # envio do código de recuperação por SMTP
+  db/
+    connection.py          # cliente Motor, criação de índices
+    models.py              # factories de documentos (schema de referência)
+  api/
+    auth.py                # /auth/*
+    ratings.py             # /ratings/*
+    tags.py                # /tags/*
+    history.py             # /history/*
+    recommendations.py     # /recommendations/* (os 4 motores)
+  recommender/
+    engine.py              # motor colaborativo
+    content.py             # motor de conteúdo (TF-IDF)
+    popularity.py          # motor de popularidade (média bayesiana)
+    hybrid.py              # motor híbrido
+    index.py               # índice de vizinhos do colaborativo
+    delta.py               # buffer de ratings novos
+    movie_info.py          # cache de exibição (pôster, ano, gênero, nota, sinopse)
+  evaluate_models.py       # avaliação final na base completa
+  evaluate_models_alpha.py # curva de alpha
+  evaluate_lambda_k_sweep.py # varredura de k, lambda e alpha
 scripts/
-├── import_movies.py          # bulk-import de movies.csv → coleção movies
-└── import_tags.py             # bulk-import de tags.csv → coleção tags
-
-src/                            # protótipos offline (CSV), não usados pela API em runtime
+  cleanup_orphans.py       # limpeza de órfãos
+  plot_results.py          # figuras dos resultados
+results/
+  final/                   # execução final (fonte das tabelas do TCC)
+  calibracao/              # varreduras de hiperparâmetros
+  amostra_20k/             # avaliação de referência em 20.000 usuários
+  figura/                  # figuras em PNG, 300 dpi
+  anteriores/              # execuções antigas, não usar como resultado do TCC
+  logs/                    # logs das varreduras
 ```
 
----
+## Pré-requisitos
 
-## 3. Configuração (`app/config.py`)
+- Python 3. A versão exata não está fixada no repositório
+- MongoDB rodando localmente (padrão `mongodb://localhost:27017`)
+- Dataset MovieLens ml-32m para popular as coleções `movies`, `ratings` e `tags`. Os arquivos CSV não estão no repositório.
 
-Lidas de variáveis de ambiente / `.env` (nomes em maiúsculo, ex. `MONGODB_URL`), com esses defaults:
+## Configuração
 
-| Variável | Default | O que controla |
+Copie `.env.example` para `.env` e preencha os valores.
+
+```bash
+cp .env.example .env
+```
+
+| Variável | Padrão | O que controla |
 |---|---|---|
-| `MONGODB_URL` | `mongodb://localhost:27017` | Conexão Mongo |
+| `MONGODB_URL` | `mongodb://localhost:27017` | Conexão MongoDB |
 | `MONGODB_DB` | `recsys` | Nome do banco |
-| `REC_METHOD` | `cosine` | Métrica de similaridade do colaborativo (`cosine` ou `pearson`) |
-| `REC_K_NEIGHBORS` | `20` | Nº de vizinhos padrão do colaborativo |
-| `REC_TOP_N` | `10` | Nº de recomendações padrão (todos os motores) |
-| `CONTENT_GENRE_WEIGHT` | `0.6` | Peso do bloco de gênero no vetor TF-IDF |
-| `CONTENT_TAG_WEIGHT` | `0.15` | Peso do bloco de tags (sinopse pega o restante: `1 - genre - tag`) |
-| `CONTENT_MIN_TERMS` | `5` | Nº de termos TF-IDF não-zero pra confiança 100% na similaridade (shrinkage — ver §6.2) |
-| `POPULARITY_MIN_COUNT_QUANTILE` | `0.90` | Percentil de nº de votos usado como `m` na média bayesiana |
-| `HYBRID_ALPHA` | `0.5` no repositório — **⚠️ configurado como `0.8` no ambiente atual** (via `.env`, provavelmente) | Peso do colaborativo no híbrido. `1.0` = só colaborativo, `0.0` = só conteúdo |
-| `JWT_SECRET` | `troque_por_um_valor_secreto_longo` | **Trocar em produção** — usado pra assinar os tokens |
+| `CACHE_DIR` | `.rec_cache` | Cache do índice colaborativo |
+| `DELTA_PATH` | `.rec_cache/delta.jsonl` | Buffer de ratings novos |
+| `REC_METHOD` | `cosine` | `cosine` ou `pearson` |
+| `REC_K_NEIGHBORS` | `50` | Vizinhos do colaborativo |
+| `REC_TOP_N` | `10` | Recomendações por resposta |
+| `CF_DAMPING` | `80` | Amortecimento da predição |
+| `HYBRID_ALPHA` | `0,7` | Peso do colaborativo no híbrido |
+| `DELTA_MAX_SIZE` | `500000` | Tamanho máximo do delta |
+| `JWT_SECRET` | placeholder público no código | **Obrigatório em produção.** Nunca use o default do código |
+| `JWT_ALGORITHM` | `HS256` | Algoritmo do JWT |
 | `JWT_EXPIRE_MINUTES` | `10080` (7 dias) | Validade do token |
+| `CORS_ORIGINS` | `https://swiped-ashen.vercel.app` | Origens liberadas (lista separada por vírgula) |
+| `CORS_ORIGIN_REGEX` | `https://swiped-[a-z0-9-]+\.vercel\.app` | Previews da Vercel (vazio desliga) |
+| `SMTP_HOST` / `SMTP_PORT` | `smtp.gmail.com` / `587` | Envio do código de recuperação |
+| `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` | e-mail genérico / placeholder | Gmail, usar senha de app, não a senha da conta |
 
-> O `HYBRID_ALPHA=0.8` do ambiente atual pesa fortemente pro colaborativo (80%) — só 20% do ranking final vem do conteúdo. Isso é sobrescrevível por requisição via `?alpha=` sem precisar mudar a config.
+Variáveis que existem em `config.py` e ainda faltam no `.env.example`. São elas `CONTENT_GENRE_WEIGHT` (0,1), `CONTENT_TAG_WEIGHT` (0,8), `CONTENT_MIN_TERMS` (3), `POPULARITY_MIN_COUNT_QUANTILE` (0,90), `PASSWORD_RESET_EXPIRE_MINUTES` (15) e `PASSWORD_RESET_MAX_ATTEMPTS` (5).
 
----
+## Como rodar
 
-## 4. Modelo de dados (MongoDB)
+```bash
+pip install -r app/requirements.txt
+uvicorn app.main:app --reload
+```
+
+Documentação interativa (Swagger) em `http://localhost:8000/docs`.
+
+No startup a API carrega os motores em memória (`engine`, `content`, `popularity`, `movie_info`). Depois de importar filmes, tags ou ratings em volume grande, reinicie a API para recarregar os motores.
+
+## Modelo de dados (MongoDB)
+
+Banco `recsys`. Índices criados no startup em `app/db/connection.py`.
 
 | Coleção | Documento | Índices |
 |---|---|---|
-| `users` | `{_id: ObjectId, firstName, lastName, username, email, password (bcrypt hash), createdAt}` | únicos em `email` e `username` |
-| `movies` | `{_id: int (= movieId), title, genres ("Ação\|Comédia"), overview, tmdb_id}` | sparse em `tmdb_id` |
-| `ratings` | `{_id, userId, movieId, rating (1\|2\|4\|5), timestamp}` | único em `(userId, movieId)`; simples em `userId`, `movieId` |
-| `tags` | `{_id, userId, movieId, tag, timestamp}` | simples em `movieId` (usado pela agregação do motor de conteúdo) |
-| `history` | `{_id, userId, movieId, action, rating (derivado), createdAt, updatedAt}` | único em `(userId, movieId)`; `userId`; `(userId, action)` |
+| `users` | `{_id, firstName, lastName, username, email, password (hash bcrypt), createdAt}` | únicos em `email` e `username` |
+| `movies` | `{_id (= movieId), title, genres ("Ação\|Comédia"), overview, tmdb_id, poster_path, release_year, runtime_minutes, vote_average}` | esparso em `tmdb_id` |
+| `ratings` | `{_id, userId, movieId, rating (1\|2\|4\|5), timestamp}` | único em `(userId, movieId)` |
+| `tags` | `{_id, userId, movieId, tag, timestamp}` | em `movieId` |
+| `history` | `{_id, userId, movieId, action, rating, createdAt, updatedAt}` | único em `(userId, movieId)` |
+| `password_resets` | código de recuperação com TTL no Mongo | TTL em `expiresAt` |
 
-**`_id` de `movies` é o próprio `movieId`** (não um ObjectId) — permite lookup direto sem índice extra, e é o mesmo valor usado como `movieId` em `ratings`/`tags`/`history`.
+`userId` é misto. Contas criadas via `/auth/signup` usam ObjectId em string, e usuários importados do MovieLens usam inteiro. `movieId` é sempre numérico, e `_id` de `movies` é o próprio id do filme.
 
-### Ratings derivados de swipe (não inseridos manualmente)
-| Ação (`history.action`) | Rating derivado |
-|---|---|
-| `liked` | 5.0 |
-| `saved` | 4.0 |
-| `not_interested` | 2.0 |
-| `disliked` | 1.0 |
+## Rotas da API
 
-`POST /history` grava em `history` **e** sincroniza automaticamente em `ratings` — os motores de recomendação leem de `ratings`, não de `history`.
+🔒 quer dizer que a rota precisa de `Authorization: Bearer <token>`.
 
----
-
-## 5. Autenticação
-
-JWT via header `Authorization: Bearer <token>`. Token contém `sub` = `userId` (ObjectId como string) e expira em `JWT_EXPIRE_MINUTES`.
-
-Fluxo: `POST /auth/signup` ou `POST /auth/signin` → recebe `token` → usa em todas as rotas marcadas 🔒 abaixo.
-
-Senha: bcrypt, truncada em 72 bytes (limite do algoritmo). Trocar senha exige `oldPassword` + `newPassword` em `PUT /auth/me`.
-
----
-
-## 6. Rotas
-
-🔒 = precisa de `Authorization: Bearer <token>`. Sem cadeado = pública.
-
-### 6.1 Auth (`/auth`)
-
-| Método/rota | Body | Resposta | Descrição |
-|---|---|---|---|
-| `POST /auth/signup` | `{firstName, lastName, username, email, password}` | `201` + `{token, tokenType, userId, username, firstName, lastName, email}` | Cria conta e já retorna token logado. `username`: só letras/números/`_`. `password`: mín. 6 chars, ao menos 1 número. `409` se email/username já existem. |
-| `POST /auth/signin` | `{email, password}` | `200` + mesmo shape do signup | Login. `401` genérico (não revela se o email existe) em credenciais inválidas. |
-| `GET /auth/me` | — | `{id, firstName, lastName, username, email, createdAt}` | Dados do usuário autenticado. |
-| `PUT /auth/me` | `{firstName?, lastName?, email?, oldPassword?, newPassword?}` | Mesmo shape do `GET /me` | Atualiza campos informados. Pra trocar senha, os dois campos de senha são obrigatórios juntos. `400` se nenhum campo enviado, `401` se `oldPassword` errado, `409` se novo email já em uso. |
-
-### 6.2 Ratings (`/ratings`)
-
-| Método/rota | Body/Query | Descrição |
-|---|---|---|
-| `POST /ratings/batch` | `{ratings: [{userId, movieId, rating}], ...}` (até 1000) | Importação em lote (migração/seed) — **sem auth**. Upsert por `(userId, movieId)`. `rating` só aceita `{1.0, 2.0, 4.0, 5.0}`. Também alimenta o `delta` do motor colaborativo pra recomendações imediatas. |
-| `GET /ratings/me?skip=&limit=` | — | Ratings do usuário autenticado, paginado (`limit` default 50). |
-
-### 6.3 Tags (`/tags`)
-
-| Método/rota | Body | Descrição |
-|---|---|---|
-| `POST /tags/batch` | `{tags: [{userId, movieId, tag}], ...}` (até 2000) | Importação em lote — **sem auth**. **Não é upsert**: mesma tag repetida ou (userId, movieId) repetido é permitido de propósito (sinal pro TF-IDF). Alimenta o motor de conteúdo — chame `POST /admin/content/rebuild` depois. |
-
-### 6.4 History / swipe (`/history`)
-
-| Método/rota | Body/Query | Descrição |
-|---|---|---|
-| `POST /history` | `{movieId, action}` (`action` ∈ liked/saved/not_interested/disliked) | Registra/atualiza o swipe (upsert por usuário+filme). Deriva o rating automaticamente e sincroniza em `ratings` + no delta do colaborativo. `422` se ação inválida. |
-| `GET /history?action=&skip=&limit=` | — | Histórico do usuário, filtro opcional por ação. |
-| `GET /history/stats` | — | `{total, liked, saved, not_interested, disliked, avgRating}`. |
-| `DELETE /history/{movie_id}` | — | Remove o swipe daquele filme. `404` se não existir. |
-
-### 6.5 Recomendações (`/recommendations`) — os 4 motores
-
-| Método/rota | Query | Descrição |
-|---|---|---|
-| `GET /recommendations/collaborative/users/{userId}` | `k` (1-200), `top_n` (1-100) | **Colaborativo**: vizinhos por similaridade de rating. `503` se índice não pronto, `404` se usuário sem avaliações. |
-| `GET /recommendations/content/users/{userId}` | `top_n` (1-100) | **Conteúdo**: perfil do usuário (filmes bem avaliados) vs. catálogo TF-IDF (gênero+tags+sinopse), cosseno. Retorna `tags_ativas` (bool). |
-| `GET /recommendations/content/movies/{movieId}/similar` | `top_n` (1-100, default 10) | **Conteúdo item-a-item**: "parecidos com X", não depende de usuário. |
-| `GET /recommendations/popular` | `top_n` (1-100, default 10) | **Popularidade**: ranking global (média bayesiana), sem personalização. |
-| `GET /recommendations/popular/users/{userId}` | `top_n` | Mesmo ranking, tirando o que o usuário já avaliou. |
-| `GET /recommendations/hybrid/users/{userId}` | `k`, `top_n`, `alpha` (0.0-1.0) | **Híbrido**: `alpha·colaborativo_norm + (1-alpha)·conteúdo_norm`. Sem `alpha` na query, usa `HYBRID_ALPHA` (0.8 no ambiente atual). Cai em popularidade em cold-start (campo `source` na resposta indica qual caminho foi usado: `hybrid` \| `popularity_cold_start` \| `popularity_no_candidates`). |
-
-Todos retornam `503` se o motor correspondente ainda não foi carregado (startup em andamento ou sem dados).
-
-### 6.6 Admin (`/admin`) — **sem autenticação hoje**
-
-| Método/rota | Descrição |
-|---|---|
-| `POST /admin/rebuild` | Reconstrói o índice colaborativo (lê todos os `ratings`). |
-| `POST /admin/content/rebuild` | Reconstrói o catálogo de conteúdo (lê `movies` + `tags`). Rodar após importar filmes/tags novos. |
-| `POST /admin/popularity/rebuild` | Reconstrói o ranking de popularidade (lê `ratings` + `movies`). |
-| `POST /admin/merge` | Incorpora o *delta* (ratings novos desde o último rebuild) ao Mongo e reconstrói o colaborativo. |
-| `GET /admin/status` | Estado de todos os motores: `index_ready`, `base_users`, `delta_entries`, `method`, `content_ready`, `content_movies`, `content_tags_ativas`, `popularity_ready`, `popularity_movies`. |
-
-> ⚠️ Ver §8 (Pendências) — essas rotas hoje não exigem token, qualquer um pode forçar um rebuild.
-
-### 6.7 Health
+### Auth (`/auth`)
 
 | Rota | Descrição |
 |---|---|
-| `GET /health` | `{status, index_ready, content_ready, popularity_ready}` — ping simples de infra. |
+| `POST /auth/signup` | Cria conta (nome, sobrenome, username, e-mail, senha) e retorna token. Senha, mín. 6 caracteres, ao menos 1 número. Username só com letras, números e `_` |
+| `POST /auth/signin` | Login com e-mail e senha, retorna token JWT |
+| `GET /auth/me` 🔒 | Dados do usuário autenticado |
+| `PUT /auth/me` 🔒 | Atualiza nome, sobrenome, e-mail ou senha. Troca de senha exige senha atual e nova |
+| `POST /auth/forgot-password` | Envia código de 6 dígitos por e-mail. A resposta é sempre a mesma mensagem genérica, exista ou não o e-mail cadastrado |
+| `POST /auth/reset-password` | Troca a senha com o código (válido por 15 min, 5 tentativas) |
 
----
+### Ratings (`/ratings`)
 
-## 7. Os motores de recomendação, em detalhe
+| Rota | Descrição |
+|---|---|
+| `GET /ratings/me` 🔒 | Ratings do usuário autenticado, paginado (`skip`, `limit`, padrão 50) |
 
-### 7.1 Colaborativo (`engine.py`)
-Recomendação por **vizinhos** — usuários com histórico de rating parecido. Mantém em memória:
-- `base_matrix`: `{userId: {movieId: rating}}` carregado do Mongo no startup
-- `delta`: buffer de ratings novos desde o último `/admin/rebuild` (arquivo em disco, `.rec_cache/delta.jsonl`) — permite recomendações "frescas" sem reconstruir o índice inteiro a cada rating novo
-- Índice de vizinhos (`index.py`) com cache em disco (`.rec_cache/*.json`/`*.npz`), reaproveitado entre reinícios da API
+### History (`/history`) 🔒
 
-`POST /admin/merge` incorpora o delta ao Mongo e reconstrói; `/admin/rebuild` reconstrói do zero.
+| Rota | Descrição |
+|---|---|
+| `POST /history` | Registra um swipe (`liked`, `saved`, `not_interested`, `disliked`) e sincroniza o rating. Um filme tem no máximo um documento por usuário (upsert). Qualquer ação pode sobrescrever outra |
+| `GET /history` | Histórico de swipes, com filtro opcional por ação |
+| `GET /history/saved` | Filmes salvos, já com dados de exibição (título, pôster, gênero, ano, duração, nota, sinopse) |
+| `GET /history/stats` | Contagem por ação e nota média |
+| `DELETE /history/{movie_id}` | Remove o swipe de um filme (204, sem corpo) |
 
-### 7.2 Conteúdo (`content.py`)
-TF-IDF em 3 blocos independentes, cada um normalizado (L2) e pesado antes de concatenar:
-- **Gênero** (peso `content_genre_weight`, default 0.6)
-- **Tags de usuário** agregadas por filme via `$group` no Mongo (peso `content_tag_weight`, default 0.15) — só entra se a coleção `tags` tiver dados
-- **Sinopse** (peso = restante: `1 - genre_weight - tag_weight`)
+### Recomendações (`/recommendations`)
 
-Perfil do usuário = soma ponderada dos vetores dos filmes com rating ≥ `LIKE_THRESHOLD` (3.0), ponderada por `rating - 2`. Recomendação = cosseno entre o perfil e o catálogo.
+Rotas por usuário aceitam só o próprio usuário, com JWT.
 
-**Shrinkage de confiança**: filme com pouco metadado (ex.: 1 gênero só, sem sinopse/tags) vira, após a normalização L2, um vetor "puro" em pouquíssimos eixos — o que produz cosseno espuriamente alto com qualquer outro filme igualmente pobre no mesmo eixo, mesmo sem relação real de conteúdo. Corrigido multiplicando toda similaridade por `confidence = min(1, nº_termos_não_zero / CONTENT_MIN_TERMS)` — filme com menos de `CONTENT_MIN_TERMS` termos tem o score proporcionalmente descontado.
+| Rota | Descrição |
+|---|---|
+| `GET /recommendations/collaborative/users/{userId}` | Colaborativo. `k` (1 a 200), `top_n` (1 a 100) |
+| `GET /recommendations/content/users/{userId}` | Conteúdo (TF-IDF). `top_n` (1 a 100) |
+| `GET /recommendations/content/movies/{movieId}/similar` (pública) | Filmes parecidos com um filme. `top_n` (padrão 10) |
+| `GET /recommendations/popular` (pública) | Ranking global por média bayesiana. `top_n` (padrão 10) |
+| `GET /recommendations/popular/users/{userId}` | Popularidade excluindo o que o usuário já avaliou |
+| `GET /recommendations/hybrid/users/{userId}` | Híbrido. `k`, `top_n`, `alpha` (0,0 a 1,0) |
 
-### 7.3 Popularidade (`popularity.py`)
-Ranking global via **média bayesiana** (mesma fórmula do "weighted rating" do IMDB):
-```
-score = (v / (v+m))·R + (m / (v+m))·C
-v = nº de votos do filme     R = média de nota do filme
-m = percentil POPULARITY_MIN_COUNT_QUANTILE do nº de votos (default 90º percentil)
-C = média de nota de todo o catálogo
-```
-Evita que um filme com poucas notas altas fique acima de um filme com milhares de notas boas. Não personaliza o score — só filtra o que o usuário já viu.
+### Health
 
-### 7.4 Híbrido (`hybrid.py`)
-Não tem estado próprio — combina os três acima em tempo de requisição:
-1. Busca os ratings do usuário direto no Mongo → se vazio, **cold-start**: cai em `/recommendations/popular` puro (`source: "popularity_cold_start"`)
-2. Pega `cf_scores` (colaborativo, todos os candidatos, não só top-N) e `profile_scores` (conteúdo, idem)
-3. Normaliza os dois (min-max, escalas diferentes: rating previsto ~1-5 vs. cosseno ~0-1)
-4. Se não houver candidato nenhum (sem vizinhos e sem perfil de conteúdo) → popularidade excluindo já vistos (`source: "popularity_no_candidates"`)
-5. Senão: `score = alpha·cf_norm + (1-alpha)·cb_norm`, ordena, corta em `top_n` (`source: "hybrid"`)
+| Rota | Descrição |
+|---|---|
+| `GET /health` | `{status, index_ready, content_ready, popularity_ready, movie_info_ready}` |
 
-Resposta traz `cf_score`/`cb_score` por item — dá pra ver o quanto cada motor contribuiu pra cada recomendação.
+## Resultados da avaliação offline
 
----
+Execução final no MovieLens ml-32m, com os parâmetros da seção de dados e limpeza e com k = 50, damping = 80 e alpha = 0,7.
 
-## 8. Scripts de importação (`scripts/`)
+![Painel com os quatro resultados da avaliação final](results/figura/fig_05_resumo.png)
 
-Standalone — não dependem do resto do projeto (não importam `app/`), rodam de qualquer pasta com `pandas`, `motor`, `pymongo` instalados.
+| Motor | Precisão@10 | Revocação@10 | Cobertura |
+|---|---|---|---|
+| Popularidade | 0,0592 | 0,0503 | 0,08% |
+| Colaborativo | 0,2081 | 0,1995 | 6,18% |
+| Conteúdo | 0,0862 | 0,0747 | 17,64% |
+| **Híbrido** | **0,2158** | **0,2056** | **6,02%** |
 
-| Script | Uso | O que faz |
+A popularidade teve o pior desempenho, com Precisão@10 de 0,0592, porque recomenda quase a mesma lista a todos. A filtragem colaborativa chegou a 0,2081, cerca de 3,5 vezes o valor da popularidade. A filtragem baseada em conteúdo atingiu 0,0862, acima da popularidade e bem abaixo da colaborativa. O híbrido teve o melhor desempenho, com Precisão@10 de 0,2158 e Revocação@10 de 0,2056. Sobre o colaborativo puro, o ganho foi de 0,0077 em precisão (3,7% em termos relativos) e de 0,0061 em revocação (3,1%).
+
+Na cobertura, a popularidade cobriu 0,08% dos 85.999 filmes, o colaborativo 6,18%, o híbrido 6,02% e o conteúdo 17,64%. A configuração mais precisa concentra as recomendações, e a mais diversa é a menos precisa.
+
+Na predição de notas, a filtragem colaborativa teve RMSE de 1,0230 e MAE de 0,8112, em 5.301.144 predições. Em uma escala de 0,5 a 5,0, um MAE abaixo de um ponto mostra que o modelo acompanha a tendência geral das notas, com dispersão considerável.
+
+### Cold-start
+
+Para o cenário de cold-start, aplicou-se o protocolo Given-N. Como o ml-32m não tem usuários novos, 10% dos usuários elegíveis (20.095) tiveram o treino truncado em 3 avaliações, simulando a chegada de alguém com pouquíssimo histórico.
+
+| Motor | Precisão@10 | Revocação@10 |
 |---|---|---|
-| `import_movies.py` | `python import_movies.py --csv movies.csv [--dry-run] [--mongodb-url ...] [--mongodb-db ...]` | Upsert por `_id` (idempotente) na coleção `movies`. Converte `genres` do JSON do TMDB pra `"Gênero1\|Gênero2"`. |
-| `import_tags.py` | `python import_tags.py --csv tags.csv [--dry-run] [...]` | `insert_many` em lotes (default 20.000) na coleção `tags`. **Não é upsert** — reimportar o mesmo CSV duplica linhas. |
+| Popularidade | 0,0409 | 0,0401 |
+| Colaborativo | 0,0386 | 0,0447 |
+| Conteúdo | 0,0190 | 0,0206 |
+| **Híbrido** | **0,0442** | **0,0520** |
 
-Depois de rodar qualquer um dos dois: `POST /admin/content/rebuild` (e `/admin/popularity/rebuild` se mexeu em `movies`) pros motores pegarem os dados novos.
+O híbrido manteve o melhor resultado e preservou cerca de 20% da precisão obtida na população completa (0,0442 dividido por 0,2158). Por isso o projeto usa a popularidade como estratégia de inicialização para usuários sem histórico e mantém o conteúdo como componente permanente do escore.
 
----
+### Escolha dos hiperparâmetros
 
-## 9. Fluxo ponta a ponta (ambiente novo)
+Os hiperparâmetros foram definidos em duas etapas. A primeira usou 3.000 usuários e varreu lambda de 4 a 120, k de 20, 50, 100 e 200, e alpha de 0,5, 0,6 e 0,7. A segunda usou 10.000 usuários para confirmar as combinações mais promissoras.
 
-1. `python scripts/import_movies.py --csv movies.csv` → popula `movies`
-2. `python scripts/import_tags.py --csv tags.csv` → popula `tags`
-3. `POST /ratings/batch` (ou os ratings vêm organicamente via `POST /history`) → popula `ratings`
-4. Subir a API (`uvicorn app.main:app`) — `engine`, `content` e `popularity` carregam sozinhos no startup
-5. `POST /auth/signup` → pegar token
-6. Testar os 4 motores:
-   - `GET /recommendations/collaborative/users/{id}`
-   - `GET /recommendations/content/users/{id}`
-   - `GET /recommendations/popular`
-   - `GET /recommendations/hybrid/users/{id}`
-7. Conferir `GET /admin/status` pra ver se todos os motores estão `ready` e com `content_tags_ativas: true`
+![Calibração de lambda e k, e de lambda e alpha](results/figura/fig_06_calibracao.png)
 
----
+A Precisão@10 cresce com lambda até cerca de 80 e depois estabiliza. Com lambda de 120 o ganho foi de 0,0004, sem efeito prático, então ficou o menor valor do platô, 80. Com lambda de 80 e alpha de 0,7, k de 50 (0,2081) superou k de 20 (0,2038), k de 100 (0,2039) e k de 200 (0,1964). Para o peso colaborativo, alpha de 0,7 (0,2081) superou alpha de 0,6 (0,2069) e alpha de 0,5 (0,2002).
 
-## 10. Pendências conhecidas (não implementadas ainda)
+![Curva completa de alpha e cobertura](results/figura/fig_07_alpha.png)
 
-- **`/admin/*` e `/recommendations/*` não exigem autenticação.** Qualquer um pode forçar rebuilds repetidos (custo de CPU/memória) ou ler recomendações de qualquer `userId`. Recomendado: exigir token nas rotas de admin no mínimo.
-- **Sem testes automatizados.** Nenhum teste unitário/integração cobre os motores ou as rotas.
-- **Avaliação numérica dos 4 motores** (RMSE/MAE, precision@k, coverage) ainda não rodou contra os dados reais do MongoDB — só existe no pipeline offline (`app.zip`/`evaluate.py`, baseado em CSV).
+Com 10.000 usuários, a curva completa de alpha tem o máximo em 0,7 (0,2007), com queda suave em 0,8 (0,1988) e 0,9 (0,1940). Nas extremidades ela reproduz os motores isolados, com 0,0853 para alpha de 0,0 (só conteúdo) e 0,1886 para alpha de 1,0 (só colaborativo), o que confirma a consistência da implementação.
+
+Detalhes e figuras em `results/README.md` e `results/final/`.
+
+Para reproduzir, parta da raiz do backend, com o ambiente virtual ativo e `PYTHONIOENCODING=utf-8` no console do Windows. Os comandos são os mesmos de `results/README.md`. A execução final leva de 10 a 15 horas.
+
+```powershell
+python app\evaluate_models.py --output results\final\resultados_full_v2 `
+    --synthetic-cold-fraction 0.1 --synthetic-cold-given-n 3
+
+python app\evaluate_lambda_k_sweep.py --sample-users 3000 --k 10 --neighbors 20,50,100,200 `
+    --lambdas 4,6,8,12,20,30,50,80,120 --alphas 0.5,0.6,0.7 `
+    --synthetic-cold-fraction 0.1 --synthetic-cold-given-n 3 `
+    --output results\calibracao\sweep_3k_v2
+
+python app\evaluate_models_alpha.py --sample-users 10000 --k 10 --k-neighbors 50 `
+    --alphas 0.0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0 `
+    --synthetic-cold-fraction 0.1 --synthetic-cold-given-n 3 `
+    --output results\calibracao\alpha_sweep_10k_v2
+
+python scripts\plot_results.py
+```
